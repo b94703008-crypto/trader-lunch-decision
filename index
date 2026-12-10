@@ -30,4 +30,342 @@
   .tier{font-size:22px;font-weight:800;margin:4px 0}
   .budget{font-size:15px}
   .chips span{display:inline-block;background:var(--bg);border:1px solid var(--line);border-radius:999px;padding:1px 10px;margin:2px 4px 2px 0;font-size:13px}
-  .warn{background:var(--warnbg);color:var(--warn);border-radius:8px;padding:8px 10px;font-size:13.5px;margin-top:8
+  .warn{background:var(--warnbg);color:var(--warn);border-radius:8px;padding:8px 10px;font-size:13.5px;margin-top:8px}
+  .shop{border-top:1px solid var(--line);padding:10px 0}
+  .shop:first-child{border-top:0}
+  .shop a{color:var(--accent);text-decoration:none}
+  .badge{display:inline-block;border-radius:4px;padding:0 6px;font-size:12px;margin-right:6px;color:#fff;background:#667085}
+  .l1{background:#12915b}.l2{background:#2457d6}.l3{background:#b54708}.l4{background:#a11a8a}
+  details summary{cursor:pointer;color:var(--accent)}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;margin-top:8px}
+  .grid label{font-size:13px;color:var(--sub);display:flex;flex-direction:column;gap:2px}
+  .grid input{width:100%;font-size:14px}
+  .err{color:var(--up)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🍱 交易員午餐決策系統</h1>
+  <div class="sub">先填今天的損益，系統決定午餐價位等級；再依天氣縮放步行距離，從 <span id="addrText"></span> 附近挑餐廳。</div>
+
+  <!-- 1. 輸入損益 -->
+  <div class="card">
+    <h2>① 今天的交易損益（NT$）</h2>
+    <div class="row">
+      <input id="pnl" type="number" inputmode="numeric" step="1" placeholder="例如 -35000 或 82000">
+      <button id="btnGo">決定午餐</button>
+      <button id="btnWeather" class="ghost">只更新天氣</button>
+    </div>
+    <div class="sub" style="margin-top:6px">獲利填正數、虧損填負數。損益只存在你的瀏覽器，不會上傳。</div>
+    <details style="margin-top:10px">
+      <summary>調整等級門檻與位置</summary>
+      <div class="grid" id="settings"></div>
+      <div class="row" style="margin-top:8px">
+        <label class="sub" style="flex:1 1 100%">用餐位置（地址或「緯度,經度」）
+          <input id="addr" style="width:100%" value="台北市中正區重慶南路一段2號">
+        </label>
+        <button id="btnSaveSet" class="ghost">儲存設定</button>
+        <button id="btnResetSet" class="ghost">還原預設</button>
+      </div>
+    </details>
+  </div>
+
+  <!-- 2. 決策結果 -->
+  <div class="card" id="decision" hidden>
+    <h2>② 今日午餐等級</h2>
+    <div id="decisionBody"></div>
+  </div>
+
+  <!-- 3. 天氣 -->
+  <div class="card" id="weatherCard" hidden>
+    <h2>③ 天氣與建議步行範圍</h2>
+    <div id="weatherBody"></div>
+    <div class="row" style="margin-top:8px">
+      <span class="sub">天氣抓不準？手動指定：</span>
+      <select id="weatherOverride">
+        <option value="auto">自動</option>
+        <option value="normal">天氣正常</option>
+        <option value="hot">很熱</option>
+        <option value="rain">下雨</option>
+        <option value="both">又熱又雨</option>
+      </select>
+    </div>
+  </div>
+
+  <!-- 4. 餐廳 -->
+  <div class="card" id="shopCard" hidden>
+    <h2>④ 附近餐廳</h2>
+    <div class="row" style="margin-bottom:6px">
+      <button id="btnPick">🎲 幫我決定</button>
+      <label class="sub"><input type="checkbox" id="chkHigher"> 也顯示更高價位</label>
+    </div>
+    <div id="pick"></div>
+    <div id="shops"></div>
+    <div class="sub" style="margin-top:8px">餐廳資料來自 OpenStreetMap；價位為依店型與店名關鍵字的<b>推估</b>，實際價格、營業時間請點 Google 地圖確認。</div>
+  </div>
+
+  <div class="sub" style="margin:16px 0">本工具僅為娛樂與自我紀律輔助，不構成任何投資建議。</div>
+</div>
+
+<script>
+/* ================= 設定與預設值 ================= */
+const DEFAULTS = {
+  // 損益門檻（NT$）：低於 t1 → 等級1；t1~t2 → 等級2；t2~t3 → 等級3；t3~t4 → 等級4；高於 t4 → 等級5
+  t1: -100000, t2: -20000, t3: 20000, t4: 100000,
+  addr: "台北市中正區重慶南路一段2號"
+};
+// 重慶南路一段2號附近的備援座標（地址解析失敗時使用，為概略位置）
+const FALLBACK = {lat: 25.0457, lon: 121.5125};
+
+const TIERS = [
+  {id:1, name:"🥡 冷靜便當", cap:100,  level:1, note:"今天先守住本金，吃簡單的。不要因為虧損而報復性大餐。"},
+  {id:2, name:"🍜 平價小吃", cap:150,  level:1, note:"小虧不傷身，吃飽就好，下午專心看盤。"},
+  {id:3, name:"🍚 標準午餐", cap:250,  level:2, note:"損益持平，正常吃、正常交易。"},
+  {id:4, name:"🍣 犒賞自己", cap:450,  level:3, note:"賺錢了，吃好一點，但別讓慶祝影響下午的紀律。"},
+  {id:5, name:"🥩 慶功大餐", cap:800,  level:4, note:"大賺的一天！記得午餐花費別超過今日獲利的 1%，並別因此加碼過度。"}
+];
+const LEVEL_LABEL = {1:"平價（約 ≤NT$150）", 2:"中價（約 NT$150–300）", 3:"中高價（約 NT$300–600）", 4:"高價（約 NT$600+）"};
+
+/* ================= 純函式 ===================== */
+function tierFor(pnl, t){
+  if(pnl <= t.t1) return TIERS[0];
+  if(pnl <= t.t2) return TIERS[1];
+  if(pnl <  t.t3) return TIERS[2];
+  if(pnl <  t.t4) return TIERS[3];
+  return TIERS[4];
+}
+// 獲利時，午餐預算再套用「不超過獲利 1%」的紀律上限（但不低於該等級下限 150）
+function budgetFor(pnl, tier){
+  if(pnl > 0) return Math.max(Math.min(tier.cap, Math.round(pnl * 0.01 / 10) * 10), 150);
+  return tier.cap;
+}
+const RAIN_CODES = new Set([51,53,55,56,57,61,63,65,66,67,80,81,82,95,96,99]);
+// 回傳 {state, radius, reasons}
+function walkRange(w, override){
+  let rain = false, hot = false; const reasons = [];
+  if(override && override !== "auto"){
+    rain = override === "rain" || override === "both";
+    hot  = override === "hot"  || override === "both";
+    reasons.push("手動指定天氣");
+  }else if(w){
+    if(w.precip > 0 || RAIN_CODES.has(w.code) || w.popNext >= 50){ rain = true; reasons.push(`下雨／降雨機率高（未來 3 小時最高 ${w.popNext}%）`); }
+    if(w.apparent >= 32 || w.temp >= 33){ hot = true; reasons.push(`很熱（體感 ${Math.round(w.apparent)}°C）`); }
+  }
+  let radius = 700, state = "天氣不錯，可以走遠一點";
+  if(rain && hot){ radius = 200; state = "又熱又雨，就近解決"; }
+  else if(rain){ radius = 250; state = "下雨，就近解決"; }
+  else if(hot){ radius = 350; state = "天氣熱，別走太遠"; }
+  return {state, radius, rain, hot, reasons};
+}
+function haversine(a, b, c, d){
+  const R = 6371000, r = x => x * Math.PI / 180;
+  const dLat = r(c - a), dLon = r(d - b);
+  const h = Math.sin(dLat/2)**2 + Math.cos(r(a)) * Math.cos(r(c)) * Math.sin(dLon/2)**2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+// 推估價位等級 1~4（OSM 幾乎沒有價格資料，只能靠店型／店名／菜系推估）
+function guessLevel(tags){
+  const name = (tags["name:zh"] || tags.name || "");
+  const cuisine = (tags.cuisine || "").toLowerCase();
+  const am = tags.amenity;
+  if(tags.stars || /fine_dining|omakase|kaiseki/.test(cuisine) || /無菜單|懷石|割烹|板前|鐵板燒|飯店|酒店|晶華|寒舍|君品|頂級|吃到飽|Buffet|buffet/.test(name)) return 4;
+  if(/steak|french|italian|seafood|sushi|barbecue|hot_pot|korean_bbq|yakiniku|teppanyaki/.test(cuisine) ||
+     /牛排|燒肉|壽喜|火鍋|鍋物|海鮮|法式|義式|日本料理|居酒屋|餐酒|粵式|港式飲茶|烤鴨|西餐|Bistro|bistro/.test(name)) return 3;
+  if(am === "fast_food" || am === "food_court" ||
+     /便當|麵|飯|粥|水餃|餃|小吃|滷肉|排骨|炒|羹|米粉|蚵|豆花|包子|饅頭|麥當勞|摩斯|肯德基|吉野家|松屋|八方雲集|三商巧福|丹丹|拉亞|隨緣|Subway|subway|漢堡|早餐|蛋餅/.test(name) ||
+     /noodle|bento|rice|dumpling|sandwich|burger|chicken|snack/.test(cuisine)) return 1;
+  return 2;
+}
+
+/* ================= 狀態與工具 ================= */
+const $ = id => document.getElementById(id);
+const LS_KEY = "trader_lunch_settings_v1";
+let settings = {...DEFAULTS};
+let origin = null;           // {lat, lon, label}
+let weather = null;
+let shops = [];              // 搜尋到的餐廳（已含距離與等級）
+let currentTier = null;
+
+function lsGet(k){ try{ return localStorage.getItem(k); }catch(e){ return null; } }
+function lsSet(k,v){ try{ localStorage.setItem(k,v); }catch(e){} }
+function esc(s){ return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+const fmt = n => (n > 0 ? "+" : "") + Math.round(n).toLocaleString("zh-TW");
+
+function loadSettings(){
+  try{ Object.assign(settings, JSON.parse(lsGet(LS_KEY) || "{}")); }catch(e){}
+  $("addr").value = settings.addr;
+  $("addrText").textContent = settings.addr;
+  const defs = [["t1","極度虧損 ≤（等級1）"],["t2","小虧 ≤（等級2）"],["t3","持平／小賺 <（等級3）"],["t4","大賺 ≥（等級5）"]];
+  $("settings").innerHTML = defs.map(([k,l]) => `<label>${l}<input type="number" data-k="${k}" value="${settings[k]}"></label>`).join("");
+}
+function readSettings(){
+  document.querySelectorAll("#settings input").forEach(i => { const v = Number(i.value); if(!isNaN(v)) settings[i.dataset.k] = v; });
+  settings.addr = $("addr").value.trim() || DEFAULTS.addr;
+  $("addrText").textContent = settings.addr;
+}
+
+/* ================= 定位（地址 → 座標）================= */
+async function geocode(addr){
+  const m = addr.match(/^\s*(-?\d+(?:\.\d+)?)\s*[,，]\s*(-?\d+(?:\.\d+)?)\s*$/);
+  if(m) return {lat: +m[1], lon: +m[2], label: addr, approx: false};
+  // 預設地址直接用內建座標，不需要連網解析（避免 CORS／服務忙碌）
+  if(addr === DEFAULTS.addr) return {...FALLBACK, label: addr, approx: false};
+  // 以 file:// 直接開啟時瀏覽器會擋 Nominatim（origin 為 null）：請部署到 GitHub Pages，或改輸入「緯度,經度」
+  if(location.protocol === "file:") return {...FALLBACK, label: addr, approx: true};
+  try{
+    const url = "https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=tw&q=" + encodeURIComponent(addr);
+    const r = await fetch(url, {headers: {"Accept-Language": "zh-TW"}});
+    if(!r.ok) throw new Error("HTTP " + r.status);
+    const j = await r.json();
+    if(j.length) return {lat: +j[0].lat, lon: +j[0].lon, label: addr, approx: false};
+  }catch(e){ console.warn("geocode failed", e); }
+  return {...FALLBACK, label: addr, approx: true};   // 備援：概略座標
+}
+
+/* ================= 天氣（Open-Meteo，免金鑰）================= */
+async function fetchWeather(lat, lon){
+  const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
+    `&current=temperature_2m,apparent_temperature,precipitation,weather_code` +
+    `&hourly=precipitation_probability&forecast_hours=4&timezone=Asia%2FTaipei`;
+  const r = await fetch(url);
+  if(!r.ok) throw new Error("天氣 HTTP " + r.status);
+  const j = await r.json();
+  const pops = (j.hourly && j.hourly.precipitation_probability || []).slice(0, 4).filter(x => x != null);
+  return {temp: j.current.temperature_2m, apparent: j.current.apparent_temperature,
+          precip: j.current.precipitation, code: j.current.weather_code,
+          popNext: pops.length ? Math.max(...pops) : 0};
+}
+
+/* ================= 餐廳（OpenStreetMap Overpass，免金鑰）================= */
+const OVERPASS = [
+  "https://overpass-api.de/api/interpreter",
+  "https://overpass.kumi.systems/api/interpreter",
+  "https://overpass.private.coffee/api/interpreter",
+  "https://overpass.openstreetmap.fr/api/interpreter"
+];
+async function fetchShops(lat, lon, radius){
+  const q = `[out:json][timeout:25];(nwr(around:${radius},${lat},${lon})[amenity~"^(restaurant|fast_food|cafe|food_court)$"][name];);out center tags 150;`;
+  let lastErr;
+  // 公用主機常因忙碌回 502/504：逐一嘗試所有主機，整輪失敗再等 2 秒重試一輪
+  for(const round of [0, 1]){
+   if(round) await new Promise(res => setTimeout(res, 2000));
+   for(const ep of OVERPASS){
+    try{
+      const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 20000);
+      const r = await fetch(ep, {method: "POST", body: "data=" + encodeURIComponent(q), signal: ctl.signal,
+                                 headers: {"Content-Type": "application/x-www-form-urlencoded"}});
+      clearTimeout(to);
+      if(!r.ok) throw new Error("HTTP " + r.status);
+      const j = await r.json();
+      const seen = new Set();
+      return j.elements.map(e => {
+        const t = e.tags || {};
+        const la = e.lat ?? e.center?.lat, lo = e.lon ?? e.center?.lon;
+        if(la == null) return null;
+        const name = t["name:zh"] || t.name;
+        const key = name + "|" + Math.round(la * 1e4) + "|" + Math.round(lo * 1e4);
+        if(seen.has(key)) return null; seen.add(key);
+        return {name, amenity: t.amenity, cuisine: t.cuisine || "", hours: t.opening_hours || "",
+                level: guessLevel(t), dist: haversine(lat, lon, la, lo), lat: la, lon: lo,
+                addr: [t["addr:street"], t["addr:housenumber"] && t["addr:housenumber"] + "號"].filter(Boolean).join("")};
+      }).filter(Boolean).sort((a,b) => a.dist - b.dist);
+    }catch(e){ lastErr = e; console.warn("Overpass 失敗：", ep, e.message); }
+   }
+  }
+  throw lastErr || new Error("Overpass 失敗");
+}
+
+/* ================= 畫面 ================= */
+function renderDecision(pnl, tier){
+  const budget = budgetFor(pnl, tier);
+  $("decision").hidden = false;
+  $("decisionBody").innerHTML = `
+    <div>今日損益：<span class="${pnl >= 0 ? "pnl-up" : "pnl-down"}">NT$ ${fmt(pnl)}</span></div>
+    <div class="tier">${tier.name}</div>
+    <div class="budget">建議預算：<b>每人 NT$ ${budget} 以內</b>　｜　價位等級：${LEVEL_LABEL[tier.level]}</div>
+    <div class="sub" style="margin-top:4px">${esc(tier.note)}</div>`;
+}
+
+function renderWeather(w, range){
+  $("weatherCard").hidden = false;
+  const wx = w ? `現在 ${Math.round(w.temp)}°C（體感 ${Math.round(w.apparent)}°C）｜降雨 ${w.precip} mm｜未來 3 小時最高降雨機率 ${w.popNext}%`
+               : `<span class="err">天氣資料取得失敗，請用下方手動指定</span>`;
+  $("weatherBody").innerHTML = `<div>${wx}</div>
+    <div class="tier" style="font-size:18px">${esc(range.state)}：步行範圍 ${range.radius} 公尺內（約 ${Math.round(range.radius / 80)} 分鐘）</div>
+    <div class="chips">${range.reasons.map(r => `<span>${esc(r)}</span>`).join("")}</div>`;
+}
+
+function mapLink(s){
+  return "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent(s.name + " " + s.lat + "," + s.lon);
+}
+function renderShops(){
+  if(!currentTier) return;
+  const showHigher = $("chkHigher").checked;
+  const list = shops.filter(s => showHigher || s.level <= currentTier.level);
+  $("shopCard").hidden = false;
+  $("pick").innerHTML = "";
+  if(!list.length){
+    $("shops").innerHTML = `<div class="sub">範圍內沒有符合價位的餐廳。可勾選「也顯示更高價位」，或到「調整設定」改地址。</div>`;
+    return;
+  }
+  $("shops").innerHTML = list.slice(0, 40).map(s => `
+    <div class="shop">
+      <span class="badge l${s.level}">${["","平價","中價","中高","高價"][s.level]}（推估）</span>
+      <a href="${esc(mapLink(s))}" target="_blank" rel="noopener noreferrer"><b>${esc(s.name)}</b></a>
+      <div class="sub">${Math.round(s.dist)} 公尺・步行約 ${Math.max(1, Math.round(s.dist / 80))} 分鐘
+        ${s.cuisine ? "・" + esc(s.cuisine) : ""}${s.addr ? "・" + esc(s.addr) : ""}${s.hours ? "・營業時間：" + esc(s.hours) : ""}</div>
+    </div>`).join("");
+}
+
+/* ================= 主流程 ================= */
+async function run(withPnl){
+  readSettings(); lsSet(LS_KEY, JSON.stringify(settings));
+  const raw = $("pnl").value.trim();
+  if(withPnl && (raw === "" || isNaN(Number(raw)))){ alert("請先輸入今天的損益（數字）"); return; }
+  if(withPnl){
+    const pnl = Number(raw);
+    currentTier = tierFor(pnl, settings);
+    renderDecision(pnl, currentTier);
+  }
+  if(!currentTier){ alert("請先輸入損益並按「決定午餐」"); return; }
+
+  $("btnGo").disabled = true;
+  try{
+    origin = await geocode(settings.addr);
+    try{ weather = await fetchWeather(origin.lat, origin.lon); }catch(e){ console.warn(e); weather = null; }
+    const range = walkRange(weather, $("weatherOverride").value);
+    renderWeather(weather, range);
+    $("shopCard").hidden = false;
+    $("shops").innerHTML = '<div class="sub">搜尋附近餐廳中…</div>';
+    shops = await fetchShops(origin.lat, origin.lon, range.radius);
+    renderShops();
+    if(origin.approx) $("shops").insertAdjacentHTML("afterbegin",
+      '<div class="warn">地址解析失敗，已改用重慶南路一段2號附近的概略座標。</div>');
+  }catch(e){
+    $("shops").innerHTML = `<div class="err">餐廳資料取得失敗：${esc(e.message)}。可稍後按「決定午餐」重試。</div>`;
+  }finally{ $("btnGo").disabled = false; }
+}
+
+$("btnGo").onclick = () => run(true);
+$("btnWeather").onclick = () => run(false);
+$("pnl").addEventListener("keydown", e => { if(e.key === "Enter") run(true); });
+$("weatherOverride").onchange = () => { if(currentTier) run(false); };
+$("chkHigher").onchange = renderShops;
+$("btnSaveSet").onclick = () => { readSettings(); lsSet(LS_KEY, JSON.stringify(settings)); alert("已儲存"); };
+$("btnResetSet").onclick = () => { try{ localStorage.removeItem(LS_KEY); }catch(e){} settings = {...DEFAULTS}; loadSettings(); };
+$("btnPick").onclick = () => {
+  const list = shops.filter(s => $("chkHigher").checked || s.level <= currentTier.level);
+  if(!list.length) return;
+  // 距離越近權重越高
+  const w = list.map(s => 1 / (50 + s.dist)); const sum = w.reduce((a,b) => a + b, 0);
+  let r = Math.random() * sum, i = 0; while(r > w[i]) { r -= w[i]; i++; if(i >= w.length - 1) break; }
+  const s = list[i];
+  $("pick").innerHTML = `<div class="warn" style="background:var(--bg);color:var(--text);border:1px solid var(--line)">
+    今天就吃：<b><a href="${esc(mapLink(s))}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">${esc(s.name)}</a></b>
+    （${Math.round(s.dist)} 公尺，約 ${Math.max(1, Math.round(s.dist / 80))} 分鐘）</div>`;
+};
+
+loadSettings();
+</script>
+</body>
+</html>
