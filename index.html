@@ -136,7 +136,7 @@ const LEVEL_LABEL = {1:"平價（約 ≤NT$150）", 2:"中價（約 NT$150–300
 /* ===== 住宿規則 =====
    等級1（賠太多）：下雨 → 地下街；天氣熱或正常 → 公園
    等級2~4（小虧／持平／小賺，賺得不夠多）→ 乖乖回家睡
-   等級5（賺很多）→ 五星級飯店                                   */
+   等級5（賺很多）→ 住飯店或旅館                                  */
 const LODGINGS = {
   park:{key:"park", icon:"🌳", name:"睡公園", reason:"賠太多錢，天氣不下雨，公園長椅伺候。",
         poi:"附近公園"},
@@ -144,9 +144,10 @@ const LODGINGS = {
         poi:"附近地下街"},
   home:{key:"home", icon:"🏠", name:"回家睡覺", reason:"今天賺得不夠多（或只是小虧），乖乖回家睡，省住宿費。",
         poi:null},
-  hotel:{key:"hotel", icon:"🏨", name:"五星級飯店", reason:"大賺的一天！今晚住五星級飯店犒賞自己。",
-        poi:"附近五星級／高級飯店"}
+  hotel:{key:"hotel", icon:"🏨", name:"住飯店／旅館", reason:"大賺的一天！今晚住飯店或旅館犒賞自己。",
+        poi:"附近飯店／旅館"}
 };
+const STAY_TYPE = {hotel:"飯店", motel:"汽車旅館", guest_house:"旅館／民宿", hostel:"青年旅館"};
 
 /* ================= 純函式 ===================== */
 function tierFor(pnl, t){
@@ -309,8 +310,7 @@ async function fetchShops(lat, lon, radius){
   }).filter(Boolean).sort((a,b) => a.dist - b.dist);
 }
 
-// 住宿地點搜尋：公園／地下街／高級飯店（範圍比餐廳大，住宿不必就近）
-const HOTEL_NAMES = "晶華|寒舍|君品|君悅|文華東方|萬豪|喜來登|威斯汀|香格里拉|亞都麗緻|圓山|美福|西華|W Taipei|Hyatt|Marriott|Sheraton|Westin|Mandarin|Regent|Shangri";
+// 住宿地點搜尋：公園／地下街／飯店旅館（範圍比餐廳大，住宿不必就近）
 async function fetchLodgingPois(kind, lat, lon){
   let q;
   if(kind === "park"){
@@ -318,8 +318,7 @@ async function fetchLodgingPois(kind, lat, lon){
   }else if(kind === "underground"){
     q = `[out:json][timeout:25];nwr(around:2500,${lat},${lon})[name~"地下街|地下商場"];out center tags 60;`;
   }else if(kind === "hotel"){
-    q = `[out:json][timeout:25];(nwr(around:3000,${lat},${lon})[tourism=hotel][stars=5];` +
-        `nwr(around:3000,${lat},${lon})[tourism=hotel][name~"${HOTEL_NAMES}"];);out center tags 60;`;
+    q = `[out:json][timeout:25];nwr(around:1500,${lat},${lon})[tourism~"^(hotel|motel|guest_house|hostel)$"][name];out center tags 80;`;
   }else return [];
   const j = await overpassRaw(q);
   const seen = new Set();
@@ -329,8 +328,9 @@ async function fetchLodgingPois(kind, lat, lon){
     const name = t["name:zh"] || t.name;
     if(la == null || !name) return null;
     if(seen.has(name)) return null; seen.add(name);
-    return {name, lat: la, lon: lo, stars: t.stars || "", dist: haversine(lat, lon, la, lo)};
-  }).filter(Boolean).sort((a,b) => a.dist - b.dist).slice(0, 8);
+    return {name, lat: la, lon: lo, stars: t.stars || "", type: STAY_TYPE[t.tourism] || "",
+            dist: haversine(lat, lon, la, lo)};
+  }).filter(Boolean).sort((a,b) => a.dist - b.dist).slice(0, 10);
 }
 
 /* ================= 畫面 ================= */
@@ -382,14 +382,14 @@ async function renderLodging(range){
   const seq = ++lodgeSeq;
   const chips = [];
   if(currentTier.id === 1) chips.push(range.rain ? "賠很多＋下雨 → 地下街" : (range.hot ? "賠很多＋天氣熱 → 公園" : "賠很多＋天氣正常 → 公園"));
-  else if(currentTier.id === 5) chips.push("賺很多 → 五星級飯店");
+  else if(currentTier.id === 5) chips.push("賺很多 → 住飯店／旅館");
   else chips.push("賺的不夠多 → 回家睡");
 
   let extra = "";
   if(L.key === "hotel"){
     const hb = Math.round(currentPnl * 0.10 / 100) * 100;
     extra = `<div class="budget">建議房費：<b>不超過今日獲利 10%，約 NT$ ${hb.toLocaleString("zh-TW")} 以內</b></div>` +
-      (hb < 5000 ? `<div class="warn">依這個比例預算可能不夠五星級房價（通常 NT$ 5,000 以上），可考慮調高「大賺」門檻，或改住便宜一點的飯店。</div>` : "");
+      (hb < 2000 ? `<div class="warn">依這個比例預算可能偏低，可考慮調高「大賺」門檻，或選平價一點的旅館。</div>` : "");
   }
   let warn = "";
   if(L.key === "park" || L.key === "underground"){
@@ -419,9 +419,9 @@ async function renderLodging(range){
       list.map(s => `
       <div class="shop">
         <a href="${esc(mapLink(s))}" target="_blank" rel="noopener noreferrer"><b>${esc(s.name)}</b></a>
-        <div class="sub">${Math.round(s.dist)} 公尺${s.stars ? "・" + esc(s.stars) + " 星" : ""}</div>
+        <div class="sub">${Math.round(s.dist)} 公尺${s.type ? "・" + esc(s.type) : ""}${s.stars ? "・" + esc(s.stars) + " 星" : ""}</div>
       </div>`).join("") +
-      (L.key === "hotel" ? `<div class="sub" style="margin-top:6px">飯店名單依店名關鍵字與 OSM 星級標記篩選，星級與房價請以官方資訊為準。</div>` : "");
+      (L.key === "hotel" ? `<div class="sub" style="margin-top:6px">住宿類型來自 OpenStreetMap 標記，房價與空房請以訂房平台或官方資訊為準。</div>` : "");
   }catch(e){
     if(seq !== lodgeSeq) return;
     $("lodgePois").innerHTML = `<div class="err" style="margin-top:8px">${esc(L.poi)}資料取得失敗：${esc(e.message)}。</div>`;
