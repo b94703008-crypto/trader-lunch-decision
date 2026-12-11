@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>交易員午餐決策系統</title>
+<title>交易員午餐住宿決策系統</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E🍱%3C/text%3E%3C/svg%3E">
 <style>
   :root{--bg:#f5f6f8;--card:#fff;--text:#1d2330;--sub:#667085;--line:#e3e6eb;--accent:#2457d6;
@@ -45,15 +45,15 @@
 </head>
 <body>
 <div class="wrap">
-  <h1>🍱 交易員午餐決策系統</h1>
-  <div class="sub">先填今天的損益，系統決定午餐價位等級；再依天氣縮放步行距離，從 <span id="addrText"></span> 附近挑餐廳。</div>
+  <h1>🍱🛏️ 交易員午餐住宿決策系統</h1>
+  <div class="sub">先填今天的損益，系統決定午餐價位與今晚住哪；再依天氣縮放步行距離，從 <span id="addrText"></span> 附近挑餐廳與住宿地點。</div>
 
   <!-- 1. 輸入損益 -->
   <div class="card">
     <h2>① 今天的交易損益（NT$）</h2>
     <div class="row">
       <input id="pnl" type="number" inputmode="numeric" step="1" placeholder="例如 -35000 或 82000">
-      <button id="btnGo">決定午餐</button>
+      <button id="btnGo">決定午餐與住宿</button>
       <button id="btnWeather" class="ghost">只更新天氣</button>
     </div>
     <div class="sub" style="margin-top:6px">獲利填正數、虧損填負數。損益只存在你的瀏覽器，不會上傳。</div>
@@ -104,6 +104,13 @@
     <div class="sub" style="margin-top:8px">餐廳資料來自 OpenStreetMap；價位為依店型與店名關鍵字的<b>推估</b>，實際價格、營業時間請點 Google 地圖確認。</div>
   </div>
 
+  <!-- 5. 住宿 -->
+  <div class="card" id="lodgeCard" hidden>
+    <h2>⑤ 今晚住哪</h2>
+    <div id="lodgeBody"></div>
+    <div id="lodgePois"></div>
+  </div>
+
   <div class="sub" style="margin:16px 0">本工具僅為娛樂與自我紀律輔助，不構成任何投資建議。</div>
 </div>
 
@@ -126,6 +133,21 @@ const TIERS = [
 ];
 const LEVEL_LABEL = {1:"平價（約 ≤NT$150）", 2:"中價（約 NT$150–300）", 3:"中高價（約 NT$300–600）", 4:"高價（約 NT$600+）"};
 
+/* ===== 住宿規則 =====
+   等級1（賠太多）：下雨 → 地下街；天氣熱或正常 → 公園
+   等級2~4（小虧／持平／小賺，賺得不夠多）→ 乖乖回家睡
+   等級5（賺很多）→ 五星級飯店                                   */
+const LODGINGS = {
+  park:{key:"park", icon:"🌳", name:"睡公園", reason:"賠太多錢，天氣不下雨，公園長椅伺候。",
+        poi:"附近公園"},
+  underground:{key:"underground", icon:"🚇", name:"睡地下街", reason:"賠太多錢又遇到下雨，只能到地下街躲雨。",
+        poi:"附近地下街"},
+  home:{key:"home", icon:"🏠", name:"回家睡覺", reason:"今天賺得不夠多（或只是小虧），乖乖回家睡，省住宿費。",
+        poi:null},
+  hotel:{key:"hotel", icon:"🏨", name:"五星級飯店", reason:"大賺的一天！今晚住五星級飯店犒賞自己。",
+        poi:"附近五星級／高級飯店"}
+};
+
 /* ================= 純函式 ===================== */
 function tierFor(pnl, t){
   if(pnl <= t.t1) return TIERS[0];
@@ -138,6 +160,12 @@ function tierFor(pnl, t){
 function budgetFor(pnl, tier){
   if(pnl > 0) return Math.max(Math.min(tier.cap, Math.round(pnl * 0.01 / 10) * 10), 150);
   return tier.cap;
+}
+// 住宿決策：依損益等級＋天氣
+function lodgingFor(tier, range){
+  if(tier.id === 1) return range.rain ? LODGINGS.underground : LODGINGS.park;
+  if(tier.id === 5) return LODGINGS.hotel;
+  return LODGINGS.home;
 }
 const RAIN_CODES = new Set([51,53,55,56,57,61,63,65,66,67,80,81,82,95,96,99]);
 // 回傳 {state, radius, reasons}
@@ -185,6 +213,8 @@ let origin = null;           // {lat, lon, label}
 let weather = null;
 let shops = [];              // 搜尋到的餐廳（已含距離與等級）
 let currentTier = null;
+let currentPnl = 0;
+let lodgeSeq = 0;            // 避免舊的住宿搜尋結果覆蓋新的
 
 function lsGet(k){ try{ return localStorage.getItem(k); }catch(e){ return null; } }
 function lsSet(k,v){ try{ localStorage.setItem(k,v); }catch(e){} }
@@ -236,17 +266,16 @@ async function fetchWeather(lat, lon){
           popNext: pops.length ? Math.max(...pops) : 0};
 }
 
-/* ================= 餐廳（OpenStreetMap Overpass，免金鑰）================= */
+/* ================= OpenStreetMap Overpass（免金鑰）================= */
 const OVERPASS = [
   "https://overpass-api.de/api/interpreter",
   "https://overpass.kumi.systems/api/interpreter",
   "https://overpass.private.coffee/api/interpreter",
   "https://overpass.openstreetmap.fr/api/interpreter"
 ];
-async function fetchShops(lat, lon, radius){
-  const q = `[out:json][timeout:25];(nwr(around:${radius},${lat},${lon})[amenity~"^(restaurant|fast_food|cafe|food_court)$"][name];);out center tags 150;`;
+// 公用主機常因忙碌回 502/504：逐一嘗試所有主機，整輪失敗再等 2 秒重試一輪
+async function overpassRaw(q){
   let lastErr;
-  // 公用主機常因忙碌回 502/504：逐一嘗試所有主機，整輪失敗再等 2 秒重試一輪
   for(const round of [0, 1]){
    if(round) await new Promise(res => setTimeout(res, 2000));
    for(const ep of OVERPASS){
@@ -256,23 +285,52 @@ async function fetchShops(lat, lon, radius){
                                  headers: {"Content-Type": "application/x-www-form-urlencoded"}});
       clearTimeout(to);
       if(!r.ok) throw new Error("HTTP " + r.status);
-      const j = await r.json();
-      const seen = new Set();
-      return j.elements.map(e => {
-        const t = e.tags || {};
-        const la = e.lat ?? e.center?.lat, lo = e.lon ?? e.center?.lon;
-        if(la == null) return null;
-        const name = t["name:zh"] || t.name;
-        const key = name + "|" + Math.round(la * 1e4) + "|" + Math.round(lo * 1e4);
-        if(seen.has(key)) return null; seen.add(key);
-        return {name, amenity: t.amenity, cuisine: t.cuisine || "", hours: t.opening_hours || "",
-                level: guessLevel(t), dist: haversine(lat, lon, la, lo), lat: la, lon: lo,
-                addr: [t["addr:street"], t["addr:housenumber"] && t["addr:housenumber"] + "號"].filter(Boolean).join("")};
-      }).filter(Boolean).sort((a,b) => a.dist - b.dist);
+      return await r.json();
     }catch(e){ lastErr = e; console.warn("Overpass 失敗：", ep, e.message); }
    }
   }
   throw lastErr || new Error("Overpass 失敗");
+}
+
+async function fetchShops(lat, lon, radius){
+  const q = `[out:json][timeout:25];(nwr(around:${radius},${lat},${lon})[amenity~"^(restaurant|fast_food|cafe|food_court)$"][name];);out center tags 150;`;
+  const j = await overpassRaw(q);
+  const seen = new Set();
+  return j.elements.map(e => {
+    const t = e.tags || {};
+    const la = e.lat ?? e.center?.lat, lo = e.lon ?? e.center?.lon;
+    if(la == null) return null;
+    const name = t["name:zh"] || t.name;
+    const key = name + "|" + Math.round(la * 1e4) + "|" + Math.round(lo * 1e4);
+    if(seen.has(key)) return null; seen.add(key);
+    return {name, amenity: t.amenity, cuisine: t.cuisine || "", hours: t.opening_hours || "",
+            level: guessLevel(t), dist: haversine(lat, lon, la, lo), lat: la, lon: lo,
+            addr: [t["addr:street"], t["addr:housenumber"] && t["addr:housenumber"] + "號"].filter(Boolean).join("")};
+  }).filter(Boolean).sort((a,b) => a.dist - b.dist);
+}
+
+// 住宿地點搜尋：公園／地下街／高級飯店（範圍比餐廳大，住宿不必就近）
+const HOTEL_NAMES = "晶華|寒舍|君品|君悅|文華東方|萬豪|喜來登|威斯汀|香格里拉|亞都麗緻|圓山|美福|西華|W Taipei|Hyatt|Marriott|Sheraton|Westin|Mandarin|Regent|Shangri";
+async function fetchLodgingPois(kind, lat, lon){
+  let q;
+  if(kind === "park"){
+    q = `[out:json][timeout:25];nwr(around:1500,${lat},${lon})[leisure=park][name];out center tags 60;`;
+  }else if(kind === "underground"){
+    q = `[out:json][timeout:25];nwr(around:2500,${lat},${lon})[name~"地下街|地下商場"];out center tags 60;`;
+  }else if(kind === "hotel"){
+    q = `[out:json][timeout:25];(nwr(around:3000,${lat},${lon})[tourism=hotel][stars=5];` +
+        `nwr(around:3000,${lat},${lon})[tourism=hotel][name~"${HOTEL_NAMES}"];);out center tags 60;`;
+  }else return [];
+  const j = await overpassRaw(q);
+  const seen = new Set();
+  return j.elements.map(e => {
+    const t = e.tags || {};
+    const la = e.lat ?? e.center?.lat, lo = e.lon ?? e.center?.lon;
+    const name = t["name:zh"] || t.name;
+    if(la == null || !name) return null;
+    if(seen.has(name)) return null; seen.add(name);
+    return {name, lat: la, lon: lo, stars: t.stars || "", dist: haversine(lat, lon, la, lo)};
+  }).filter(Boolean).sort((a,b) => a.dist - b.dist).slice(0, 8);
 }
 
 /* ================= 畫面 ================= */
@@ -317,17 +375,70 @@ function renderShops(){
     </div>`).join("");
 }
 
+// 住宿卡：先立即顯示決策，再非同步載入附近地點
+async function renderLodging(range){
+  if(!currentTier) return;
+  const L = lodgingFor(currentTier, range);
+  const seq = ++lodgeSeq;
+  const chips = [];
+  if(currentTier.id === 1) chips.push(range.rain ? "賠很多＋下雨 → 地下街" : (range.hot ? "賠很多＋天氣熱 → 公園" : "賠很多＋天氣正常 → 公園"));
+  else if(currentTier.id === 5) chips.push("賺很多 → 五星級飯店");
+  else chips.push("賺的不夠多 → 回家睡");
+
+  let extra = "";
+  if(L.key === "hotel"){
+    const hb = Math.round(currentPnl * 0.10 / 100) * 100;
+    extra = `<div class="budget">建議房費：<b>不超過今日獲利 10%，約 NT$ ${hb.toLocaleString("zh-TW")} 以內</b></div>` +
+      (hb < 5000 ? `<div class="warn">依這個比例預算可能不夠五星級房價（通常 NT$ 5,000 以上），可考慮調高「大賺」門檻，或改住便宜一點的飯店。</div>` : "");
+  }
+  let warn = "";
+  if(L.key === "park" || L.key === "underground"){
+    warn = `<div class="warn">⚠️ 這是娛樂用的遊戲規則。現實中公園、地下街夜間過夜可能違反管理規定，也有安全與保暖問題（冬天夜晚偏冷）；真的虧很多，請回家或找安全的住處。</div>`;
+  }
+  const coldNote = (weather && weather.temp <= 15 && L.key === "park")
+    ? `<div class="warn">目前氣溫 ${Math.round(weather.temp)}°C，偏冷，睡公園請自行斟酌。</div>` : "";
+
+  $("lodgeCard").hidden = false;
+  $("lodgeBody").innerHTML = `
+    <div class="tier">${L.icon} ${esc(L.name)}</div>
+    <div>${esc(L.reason)}</div>
+    ${extra}
+    <div class="chips" style="margin-top:6px">${chips.map(c => `<span>${esc(c)}</span>`).join("")}</div>
+    ${coldNote}${warn}`;
+
+  if(!L.poi || !origin){ $("lodgePois").innerHTML = ""; return; }
+  $("lodgePois").innerHTML = `<div class="sub" style="margin-top:8px">搜尋${esc(L.poi)}中…</div>`;
+  try{
+    const list = await fetchLodgingPois(L.key, origin.lat, origin.lon);
+    if(seq !== lodgeSeq) return;   // 已有更新的查詢
+    if(!list.length){
+      $("lodgePois").innerHTML = `<div class="sub" style="margin-top:8px">在附近沒有找到${esc(L.poi)}的資料。</div>`;
+      return;
+    }
+    $("lodgePois").innerHTML = `<div class="sub" style="margin-top:8px">${esc(L.poi)}（由近到遠）：</div>` +
+      list.map(s => `
+      <div class="shop">
+        <a href="${esc(mapLink(s))}" target="_blank" rel="noopener noreferrer"><b>${esc(s.name)}</b></a>
+        <div class="sub">${Math.round(s.dist)} 公尺${s.stars ? "・" + esc(s.stars) + " 星" : ""}</div>
+      </div>`).join("") +
+      (L.key === "hotel" ? `<div class="sub" style="margin-top:6px">飯店名單依店名關鍵字與 OSM 星級標記篩選，星級與房價請以官方資訊為準。</div>` : "");
+  }catch(e){
+    if(seq !== lodgeSeq) return;
+    $("lodgePois").innerHTML = `<div class="err" style="margin-top:8px">${esc(L.poi)}資料取得失敗：${esc(e.message)}。</div>`;
+  }
+}
+
 /* ================= 主流程 ================= */
 async function run(withPnl){
   readSettings(); lsSet(LS_KEY, JSON.stringify(settings));
   const raw = $("pnl").value.trim();
   if(withPnl && (raw === "" || isNaN(Number(raw)))){ alert("請先輸入今天的損益（數字）"); return; }
   if(withPnl){
-    const pnl = Number(raw);
-    currentTier = tierFor(pnl, settings);
-    renderDecision(pnl, currentTier);
+    currentPnl = Number(raw);
+    currentTier = tierFor(currentPnl, settings);
+    renderDecision(currentPnl, currentTier);
   }
-  if(!currentTier){ alert("請先輸入損益並按「決定午餐」"); return; }
+  if(!currentTier){ alert("請先輸入損益並按「決定午餐與住宿」"); return; }
 
   $("btnGo").disabled = true;
   try{
@@ -335,14 +446,19 @@ async function run(withPnl){
     try{ weather = await fetchWeather(origin.lat, origin.lon); }catch(e){ console.warn(e); weather = null; }
     const range = walkRange(weather, $("weatherOverride").value);
     renderWeather(weather, range);
+
     $("shopCard").hidden = false;
     $("shops").innerHTML = '<div class="sub">搜尋附近餐廳中…</div>';
-    shops = await fetchShops(origin.lat, origin.lon, range.radius);
-    renderShops();
-    if(origin.approx) $("shops").insertAdjacentHTML("afterbegin",
-      '<div class="warn">地址解析失敗，已改用重慶南路一段2號附近的概略座標。</div>');
-  }catch(e){
-    $("shops").innerHTML = `<div class="err">餐廳資料取得失敗：${esc(e.message)}。可稍後按「決定午餐」重試。</div>`;
+    try{
+      shops = await fetchShops(origin.lat, origin.lon, range.radius);
+      renderShops();
+      if(origin.approx) $("shops").insertAdjacentHTML("afterbegin",
+        '<div class="warn">地址解析失敗，已改用重慶南路一段2號附近的概略座標。</div>');
+    }catch(e){
+      $("shops").innerHTML = `<div class="err">餐廳資料取得失敗：${esc(e.message)}。可稍後按「決定午餐與住宿」重試。</div>`;
+    }
+    // 住宿：餐廳搜尋失敗也照樣給出決策
+    renderLodging(range);
   }finally{ $("btnGo").disabled = false; }
 }
 
